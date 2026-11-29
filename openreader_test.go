@@ -3,6 +3,7 @@ package filesystem_fat32
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -211,8 +212,50 @@ func TestOpenReaderForwardsSyncToTheBacking(t *testing.T) {
 	}
 }
 
+// OpenReader over a writable backing with no Sync: the file's Sync must not
+// claim durability (ErrSyncUnsupported); over a bare reader nothing can have
+// been written, so Sync stays nil.
+func TestOpenReaderSyncWithoutBackingSync(t *testing.T) {
+	img := &memImage{b: make([]byte, fat32TestSize)}
+	if _, err := FormatImage(img, fat32TestSize, FormatConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	seed, err := OpenReader(img, fat32TestSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.WriteFile("/S.BIN", []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seed.Close()
+	cases := []struct {
+		name    string
+		backing io.ReaderAt
+		want    error
+	}{
+		{"writable, no Sync", img, ErrSyncUnsupported},
+		{"read-only", bytes.NewReader(img.b), nil},
+	}
+	for _, tc := range cases {
+		fs, err := OpenReader(tc.backing, fat32TestSize)
+		if err != nil {
+			t.Fatal(tc.name, err)
+		}
+		f, err := fs.(filesystem.Opener).OpenFile("/S.BIN")
+		if err != nil {
+			t.Fatal(tc.name, err)
+		}
+		got := probeWritable(t, f).Sync()
+		if tc.want == nil && got != nil || tc.want != nil && !errors.Is(got, tc.want) {
+			t.Errorf("%s: Sync = %v, want %v", tc.name, got, tc.want)
+		}
+		f.Close()
+		fs.Close()
+	}
+}
+
 // Nothing is invented where the backing has no Sync: the adapter must not gain
-// one, and Sync succeeds as it always did.
+// one.
 func TestOpenReaderDoesNotInventASync(t *testing.T) {
 	img := &memImage{b: make([]byte, fat32TestSize)}
 	if _, ok := readOnlyOrWritable(img).(interface{ Sync() error }); ok {
