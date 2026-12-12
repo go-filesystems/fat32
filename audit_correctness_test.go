@@ -3,9 +3,12 @@ package filesystem_fat32
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/go-volumes/safeio"
 )
 
 func newTestVolume(t *testing.T) (*fat32FS, string) {
@@ -120,8 +123,9 @@ func TestCheckNotDescendant_CycleAndErrors(t *testing.T) {
 	q := dirClusterOf(t, fs, "/P/Q")
 	// Make P's ".." point at Q: P -> Q -> P is a cycle that never reaches root.
 	mustOK(t, "setDotDot", fs.setDotDot(p, q))
-	if err := fs.checkNotDescendant(0x0FFFFF, q); err == nil {
-		t.Fatal("cycle was not detected")
+	// The VisitSet ends the walk after one lap, long before the hop bound.
+	if err := fs.checkNotDescendant(0x0FFFFF, q); !errors.Is(err, safeio.ErrCycle) {
+		t.Fatalf("cycle err = %v, want safeio.ErrCycle", err)
 	}
 	if err := fs.checkNotDescendant(5, 0x0FFFFFF0); err == nil {
 		t.Fatal("an out-of-volume parent was not refused")

@@ -642,6 +642,7 @@ func (fs *fat32FS) checkRenameTarget(srcAttr, dstAttr byte, dstCluster uint32) e
 // is bounded by the cluster count so a hostile ".." cycle cannot loop.
 func (fs *fat32FS) checkNotDescendant(src, dstParent uint32) error {
 	cur := dstParent
+	var visited safeio.VisitSet
 	for hops := int64(0); hops <= fs.clusterCount(); hops++ {
 		if cur == src {
 			return fmt.Errorf("cannot move a directory into itself or its own descendant")
@@ -649,7 +650,12 @@ func (fs *fat32FS) checkNotDescendant(src, dstParent uint32) error {
 		if cur < 2 || cur == fs.info.RootCluster {
 			return nil
 		}
-		buf, err := fs.readDirBuf(cur)
+		if err := visited.Check(uint64(cur)); err != nil {
+			return fmt.Errorf("directory parent chain does not terminate: %w", err)
+		}
+		// ".." is the second entry of the first cluster: read that cluster
+		// only, so a hostile chain costs one cluster per hop.
+		buf, err := fs.readClusterChain(cur, uint64(fs.info.ClusterSize()))
 		if err != nil {
 			return err
 		}
