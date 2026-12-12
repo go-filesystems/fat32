@@ -127,6 +127,9 @@ func (fs *fat32FS) chainClusters(start uint32, size uint64) ([]uint32, int64, er
 		if err := guard.Next(); err != nil {
 			return nil, 0, fmt.Errorf("fat32: cluster chain from %d: %w", start, err)
 		}
+		if _, err := fs.clusterOff(cluster); err != nil {
+			return nil, 0, fmt.Errorf("fat32: cluster chain from %d: %w", start, err)
+		}
 		if err := visited.Check(uint64(cluster)); err != nil {
 			return nil, 0, fmt.Errorf("fat32: cluster chain from %d: %w", start, err)
 		}

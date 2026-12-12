@@ -342,10 +342,7 @@ func (fs *fat32FS) allocClusterRun(n int) ([]uint32, error) {
 	if fs.info.fixedRoot() {
 		return fs.freeRun(n)
 	}
-	last := int64(fs.info.TotalSectors/uint32(fs.info.SectorsPerCluster)) + 2
-	if fatEntries := int64(fs.info.FATSize) * int64(fs.info.BytesPerSector) / 4; fatEntries < last {
-		last = fatEntries
-	}
+	last := fs.clusterCount() + 2
 	fatBase := fs.info.FATOffset(fs.partOffset)
 	out := make([]uint32, 0, n)
 	buf := make([]byte, fatEntriesPerScanRead*4)

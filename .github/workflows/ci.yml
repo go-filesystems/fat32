@@ -86,7 +86,16 @@ jobs:
         env:
           # A skip here would look exactly like a pass.
           FAT32_REQUIRE_MTOOLS: "1"
+          # The bomb tests assert a refusal, not an out-of-memory kill: a
+          # parser that allocates from a hostile length fails here instead of
+          # being tolerated by a large runner.
+          GOMEMLIMIT: 1GiB
         run: go test -mod=mod -race -coverprofile=cover.out -covermode=atomic ./...
+
+      - name: Vulnerability check (govulncheck)
+        if: matrix.arch == 'amd64'
+        working-directory: fat32
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Enforce coverage gate
         working-directory: fat32
