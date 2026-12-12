@@ -282,6 +282,13 @@ func (fs *fat32FS) WriteFile(path string, data []byte, perm os.FileMode) error {
 		old8dot3 := buf[startOff+(count-1)*dirEntrySize : startOff+count*dirEntrySize]
 		oldCluster = uint32(binary.LittleEndian.Uint16(old8dot3[20:22]))<<16 |
 			uint32(binary.LittleEndian.Uint16(old8dot3[26:28]))
+		// Refuse a start cluster outside the volume before anything is
+		// written: otherwise the new file is stored and the entry replaced,
+		// then the old chain cannot be freed and the call reports an error
+		// for a change that already happened.
+		if oldCluster >= 2 && !fs.validCluster(oldCluster) {
+			return fmt.Errorf("fat32: %q: start cluster %d is outside the volume", path, oldCluster)
+		}
 		for i := 0; i < count; i++ {
 			buf[startOff+i*dirEntrySize] = 0xE5
 		}
@@ -371,8 +378,8 @@ func (fs *fat32FS) MkDir(path string, perm os.FileMode) error {
 	dotdot := fs.dotDotCluster(parentCluster)
 	binary.LittleEndian.PutUint16(clusterBuf[52:54], uint16(dotdot>>16))
 	binary.LittleEndian.PutUint16(clusterBuf[58:60], uint16(dotdot))
-	clusterOff := fs.info.DataOffset(fs.partOffset) + int64(cluster-2)*int64(fs.info.ClusterSize())
-	if _, err := fs.f.WriteAt(clusterBuf, clusterOff); err != nil {
+	// cluster was accepted by setFATEntry above, so its offset is in range.
+	if _, err := fs.f.WriteAt(clusterBuf, fs.clusterAddr(cluster)); err != nil {
 		return fmt.Errorf("fat32: write directory cluster: %w", err)
 	}
 	attr := byte(fatAttrDirectory)
@@ -504,6 +511,16 @@ func (fs *fat32FS) Rename(oldPath, newPath string) error {
 	// than restamping them to "now" (POSIX rename leaves mtime untouched). The
 	// backing bytes get cleared when the old slots are marked deleted below.
 	oldStamp := append([]byte(nil), old8dot3...)
+	// A directory cannot move into itself or one of its own descendants: its
+	// subtree would be cut off the tree and become unreachable.
+	if oldAttr&fatAttrDirectory != 0 && oldCluster >= 2 {
+		if !fs.validCluster(oldCluster) {
+			return fmt.Errorf("fat32: rename %q: start cluster %d is outside the volume", oldPath, oldCluster)
+		}
+		if err := fs.checkNotDescendant(oldCluster, newParentCluster); err != nil {
+			return fmt.Errorf("fat32: rename %q to %q: %w", oldPath, newPath, err)
+		}
+	}
 
 	var newBuf []byte
 	if newParentCluster == oldParentCluster {
@@ -522,6 +539,9 @@ func (fs *fat32FS) Rename(oldPath, newPath string) error {
 		new8dot3 := newBuf[newStart+(newCount-1)*dirEntrySize : newStart+newCount*dirEntrySize]
 		existCluster = uint32(binary.LittleEndian.Uint16(new8dot3[20:22]))<<16 |
 			uint32(binary.LittleEndian.Uint16(new8dot3[26:28]))
+		if err := fs.checkRenameTarget(oldAttr, new8dot3[11], existCluster); err != nil {
+			return fmt.Errorf("fat32: rename %q to %q: %w", oldPath, newPath, err)
+		}
 		for i := 0; i < newCount; i++ {
 			newBuf[newStart+i*dirEntrySize] = 0xE5
 		}
@@ -579,6 +599,73 @@ func (fs *fat32FS) Rename(oldPath, newPath string) error {
 		return fs.freeChainFlush(existCluster)
 	}
 	return nil
+}
+
+// checkRenameTarget applies POSIX rename(2) rules to an existing target: a
+// file cannot replace a directory, a directory cannot replace a file, and a
+// directory target must be empty. Without this a file replaced a non-empty
+// directory and its whole subtree was orphaned.
+func (fs *fat32FS) checkRenameTarget(srcAttr, dstAttr byte, dstCluster uint32) error {
+	srcDir := srcAttr&fatAttrDirectory != 0
+	dstDir := dstAttr&fatAttrDirectory != 0
+	switch {
+	case dstDir && !srcDir:
+		return fmt.Errorf("target is a directory")
+	case !dstDir && srcDir:
+		return fmt.Errorf("target is not a directory")
+	case !dstDir:
+		return nil
+	}
+	// A start cluster below 2 reads as an empty chain, hence an empty directory.
+	buf, err := fs.readDirBuf(dstCluster)
+	if err != nil {
+		return err
+	}
+	for off := 0; off+dirEntrySize <= len(buf); off += dirEntrySize {
+		first := buf[off]
+		if first == 0x00 {
+			break
+		}
+		if first == 0xE5 || buf[off+11]&0x3F == 0x0F {
+			continue
+		}
+		if first == '.' {
+			continue
+		}
+		return fmt.Errorf("target directory is not empty")
+	}
+	return nil
+}
+
+// checkNotDescendant refuses a move of directory src into dstParent when
+// dstParent is src or lies below it, walking the ".." chain upward. The walk
+// is bounded by the cluster count so a hostile ".." cycle cannot loop.
+func (fs *fat32FS) checkNotDescendant(src, dstParent uint32) error {
+	cur := dstParent
+	var visited safeio.VisitSet
+	for hops := int64(0); hops <= fs.clusterCount(); hops++ {
+		if cur == src {
+			return fmt.Errorf("cannot move a directory into itself or its own descendant")
+		}
+		if cur < 2 || cur == fs.info.RootCluster {
+			return nil
+		}
+		if err := visited.Check(uint64(cur)); err != nil {
+			return fmt.Errorf("directory parent chain does not terminate: %w", err)
+		}
+		// ".." is the second entry of the first cluster: read that cluster
+		// only, so a hostile chain costs one cluster per hop.
+		buf, err := fs.readClusterChain(cur, uint64(fs.info.ClusterSize()))
+		if err != nil {
+			return err
+		}
+		if len(buf) < 2*dirEntrySize || string(buf[dirEntrySize:dirEntrySize+2]) != ".." {
+			return nil
+		}
+		e := buf[dirEntrySize : 2*dirEntrySize]
+		cur = uint32(binary.LittleEndian.Uint16(e[20:22]))<<16 | uint32(binary.LittleEndian.Uint16(e[26:28]))
+	}
+	return fmt.Errorf("directory parent chain does not terminate")
 }
 
 // Truncate resizes the regular file at path to newSize bytes in place.
@@ -663,7 +750,6 @@ func (fs *fat32FS) shrinkChain(firstCluster uint32, keepClusters, newSize int64)
 		return fs.freeChain(firstCluster)
 	}
 	clusterSize := int64(fs.info.ClusterSize())
-	dataBase := fs.info.DataOffset(fs.partOffset)
 
 	// Walk to the last cluster we keep (index keepClusters-1).
 	cluster := firstCluster
@@ -703,7 +789,8 @@ func (fs *fat32FS) shrinkChain(firstCluster uint32, keepClusters, newSize int64)
 	if slack != 0 {
 		zeroLen := clusterSize - slack
 		zeros := make([]byte, zeroLen)
-		off := dataBase + int64(cluster-2)*clusterSize + slack
+		// fatEntry(cluster) above accepted it, so it lies inside the volume.
+		off := fs.clusterAddr(cluster) + slack
 		if _, err := fs.f.WriteAt(zeros, off); err != nil {
 			return fmt.Errorf("fat32: zero slack in cluster %d: %w", cluster, err)
 		}
@@ -718,7 +805,6 @@ func (fs *fat32FS) shrinkChain(firstCluster uint32, keepClusters, newSize int64)
 // previously empty).
 func (fs *fat32FS) growChain(firstCluster uint32, oldClusters, newClusters, oldSize int64) (uint32, error) {
 	clusterSize := int64(fs.info.ClusterSize())
-	dataBase := fs.info.DataOffset(fs.partOffset)
 
 	// Zero the slack in the existing last cluster so the grown region reads
 	// zeros across the old-size boundary.
@@ -739,7 +825,11 @@ func (fs *fat32FS) growChain(firstCluster uint32, oldClusters, newClusters, oldS
 			}
 			if last >= 2 {
 				zeros := make([]byte, clusterSize-slack)
-				off := dataBase + int64(last-2)*clusterSize + slack
+				base, err := fs.clusterOff(last)
+				if err != nil {
+					return 0, err
+				}
+				off := base + slack
 				if _, err := fs.f.WriteAt(zeros, off); err != nil {
 					return 0, fmt.Errorf("fat32: zero slack in cluster %d: %w", last, err)
 				}
@@ -770,7 +860,8 @@ func (fs *fat32FS) growChain(firstCluster uint32, oldClusters, newClusters, oldS
 			rollback()
 			return 0, err
 		}
-		off := dataBase + int64(c-2)*clusterSize
+		// c was accepted by setFATEntry above, so its offset is in range.
+		off := fs.clusterAddr(c)
 		if _, err := fs.f.WriteAt(zeroCluster, off); err != nil {
 			rollback()
 			return 0, fmt.Errorf("fat32: zero new cluster %d: %w", c, err)
@@ -894,7 +985,7 @@ func readInfo(r io.ReaderAt, partOffset int64) (Info, error) {
 		return Info{}, fmt.Errorf("fat32: unexpected filesystem type label %q", typeLabel)
 	}
 
-	return Info{
+	info := Info{
 		Type:              FAT32,
 		OEMName:           trimASCII(buf[3:11]),
 		BytesPerSector:    bytesPerSector,
@@ -911,7 +1002,18 @@ func readInfo(r io.ReaderAt, partOffset int64) (Info, error) {
 		VolumeID:          le.Uint32(buf[67:]),
 		VolumeLabel:       trimASCII(buf[71:82]),
 		TypeLabel:         typeLabel,
-	}, nil
+	}
+	// The geometry must leave room for data clusters, and the root cluster must
+	// be one of them: every later offset is derived from these numbers.
+	count := info.dataClusterCount()
+	if count == 0 {
+		return Info{}, fmt.Errorf("fat32: volume has no data clusters (reserved %d, %d FATs of %d sectors, %d sectors in all)",
+			reservedSectors, fatCount, fatSize, totalSectors)
+	}
+	if int64(rootCluster) >= count+2 {
+		return Info{}, fmt.Errorf("fat32: root cluster %d is outside the volume (valid 2..%d)", rootCluster, count+1)
+	}
+	return info, nil
 }
 
 // deviceFileSize returns the byte length of the backing file, used as the
@@ -1039,7 +1141,6 @@ func (fs *fat32FS) writeDirBufChain(startCluster uint32, buf []byte) error {
 		return fs.writeFixedRoot(buf)
 	}
 	clusterSize := int64(fs.info.ClusterSize())
-	dataBase := fs.info.DataOffset(fs.partOffset)
 	cluster := startCluster
 	// C1: bound the chain walk. A freshly allocated extension cluster (below)
 	// is also a "visit", so the budget is cluster count plus the dir cap worth
@@ -1054,7 +1155,10 @@ func (fs *fat32FS) writeDirBufChain(startCluster uint32, buf []byte) error {
 		if err := visited.Check(uint64(cluster)); err != nil {
 			return fmt.Errorf("fat32: write directory chain from %d: %w", startCluster, err)
 		}
-		off := dataBase + int64(cluster-2)*clusterSize
+		off, err := fs.clusterOff(cluster)
+		if err != nil {
+			return err
+		}
 		end := pos + int(clusterSize)
 		if end > len(buf) {
 			end = len(buf)
@@ -1086,7 +1190,8 @@ func (fs *fat32FS) writeDirBufChain(startCluster uint32, buf []byte) error {
 			// Zero the new cluster so that the unused 32-byte slots end with
 			// the 0x00 sentinel byte that directory parsers expect.
 			zeroBuf := make([]byte, clusterSize)
-			newOff := dataBase + int64(newCluster-2)*clusterSize
+			// newCluster was accepted by setFATEntry above.
+			newOff := fs.clusterAddr(newCluster)
 			if _, err := fs.f.WriteAt(zeroBuf, newOff); err != nil {
 				return fmt.Errorf("fat32: zero new directory cluster %d: %w", newCluster, err)
 			}
@@ -1614,6 +1719,9 @@ func parseRootDirMetadata(buf []byte) []rootDirEntry {
 		}
 		lfnChars = nil
 		lfnBad = false
+		if unsafeEntryName(name) {
+			continue
+		}
 		e := rootDirEntry{
 			cluster: uint32(le.Uint16(entry[20:22]))<<16 | uint32(le.Uint16(entry[26:28])),
 			name:    name,
@@ -1666,9 +1774,29 @@ func rootPathName(path string, prefix string) (string, error) {
 	return name, nil
 }
 
+// unsafeEntryName reports a decoded name that must never reach a caller: a
+// path separator or a NUL would let a forged entry escape the directory it is
+// joined into (copy, extraction). Such an entry is dropped from the listing.
+func unsafeEntryName(name string) bool {
+	return strings.ContainsAny(name, "/\\\x00")
+}
+
+// shortName decodes an 8.3 entry. The NT/Windows reserved byte (offset 12)
+// records that the base name (bit 0x08) or the extension (bit 0x10) was stored
+// in lower case, which Windows and mtools both write.
 func shortName(entry []byte) string {
 	base := strings.TrimRight(string(entry[0:8]), " ")
 	ext := strings.TrimRight(string(entry[8:11]), " ")
+	var nt byte
+	if len(entry) > 12 {
+		nt = entry[12] // callers may pass only the 11-byte name field
+	}
+	if nt&0x08 != 0 {
+		base = strings.ToLower(base)
+	}
+	if nt&0x10 != 0 {
+		ext = strings.ToLower(ext)
+	}
 	if ext == "" {
 		return base
 	}
@@ -1691,7 +1819,59 @@ func (fs *fat32FS) clusterCount() int64 {
 	if fs.info.fixedRoot() {
 		return int64(fs.info.DataClusters)
 	}
-	return int64(fs.info.TotalSectors) / int64(fs.info.SectorsPerCluster)
+	return fs.info.dataClusterCount()
+}
+
+// maxFAT32Clusters is the highest count of data clusters a FAT32 volume can
+// number: valid clusters are 2..count+1 and 0x0FFFFFF7 is the bad-cluster mark
+// (fatgen103, "FAT Entry Values").
+const maxFAT32Clusters = 0x0FFFFFF5
+
+// dataClusterCount is CountofClusters of fatgen103: the clusters of the data
+// area that the boundary parameter block really holds and the FAT can
+// describe. A FAT12/16 volume carries it in DataClusters; a FAT32 one derives
+// it, so the valid cluster numbers are 2..dataClusterCount+1 and never address
+// a byte outside the FAT or the volume. All arithmetic is in uint64.
+func (info Info) dataClusterCount() int64 {
+	if info.fixedRoot() {
+		return int64(info.DataClusters)
+	}
+	dataStart := uint64(info.ReservedSectors) + uint64(info.FATCount)*uint64(info.FATSize)
+	if uint64(info.TotalSectors) <= dataStart || info.SectorsPerCluster == 0 {
+		return 0
+	}
+	count := (uint64(info.TotalSectors) - dataStart) / uint64(info.SectorsPerCluster)
+	if fatEntries := uint64(info.FATSize) * uint64(info.BytesPerSector) / 4; fatEntries < count+2 {
+		if fatEntries < 2 {
+			return 0
+		}
+		count = fatEntries - 2
+	}
+	if count > maxFAT32Clusters {
+		count = maxFAT32Clusters
+	}
+	return int64(count)
+}
+
+// validCluster reports whether c names a data cluster of the volume.
+func (fs *fat32FS) validCluster(c uint32) bool {
+	return c >= 2 && int64(c) < fs.clusterCount()+2
+}
+
+// clusterOff is the absolute byte offset of data cluster c, or an error when c
+// is not a cluster of the volume. Every cluster number read from the disk goes
+// through it (or validCluster) before it is turned into an offset.
+func (fs *fat32FS) clusterOff(c uint32) (int64, error) {
+	if !fs.validCluster(c) {
+		return 0, fmt.Errorf("fat32: cluster %d is outside the volume (valid 2..%d)", c, fs.clusterCount()+1)
+	}
+	return fs.clusterAddr(c), nil
+}
+
+// clusterAddr is the arithmetic of clusterOff with no check. It is only for a
+// cluster that setFATEntry has just accepted (so validCluster held).
+func (fs *fat32FS) clusterAddr(c uint32) int64 {
+	return fs.info.DataOffset(fs.partOffset) + int64(c-2)*int64(fs.info.ClusterSize())
 }
 
 // chainGuardLimit is the iteration ceiling applied to every FAT-chain walk via
@@ -1722,7 +1902,6 @@ func (fs *fat32FS) readClusterChain(start uint32, size uint64) ([]byte, error) {
 		return []byte{}, nil
 	}
 	clusterSize := int64(fs.info.ClusterSize())
-	dataBase := fs.info.DataOffset(fs.partOffset)
 
 	// Cap the requested size at the volume's real data capacity so a forged
 	// FileSize cannot drive an over-large allocation. clusterCount and
@@ -1751,7 +1930,10 @@ func (fs *fat32FS) readClusterChain(start uint32, size uint64) ([]byte, error) {
 		if err := visited.Check(uint64(cluster)); err != nil {
 			return nil, fmt.Errorf("fat32: cluster chain from %d: %w", start, err)
 		}
-		off := dataBase + int64(cluster-2)*clusterSize
+		off, err := fs.clusterOff(cluster)
+		if err != nil {
+			return nil, fmt.Errorf("fat32: cluster chain from %d: %w", start, err)
+		}
 		clusterBuf, err := readBacked(fs.f, off, clusterSize)
 		if err != nil {
 			return nil, fmt.Errorf("fat32: read cluster %d: %w", cluster, err)
@@ -1795,9 +1977,9 @@ func (fs *fat32FS) writeData(data []byte) (uint32, error) {
 			return 0, err
 		}
 	}
-	dataBase := fs.info.DataOffset(fs.partOffset)
 	for i, c := range allocated {
-		off := dataBase + int64(c-2)*clusterSize
+		// every c was accepted by setFATEntry above.
+		off := fs.clusterAddr(c)
 		start := int64(i) * clusterSize
 		end := start + clusterSize
 		if end > int64(len(data)) {
@@ -1820,10 +2002,10 @@ func (fs *fat32FS) allocCluster() (uint32, error) {
 	if fs.info.fixedRoot() {
 		return fs.allocNarrow()
 	}
-	clusterCount := fs.info.TotalSectors / uint32(fs.info.SectorsPerCluster)
+	last := uint32(fs.clusterCount()) + 2
 	fatBase := fs.info.FATOffset(fs.partOffset)
 	var buf [4]byte
-	for c := uint32(2); c < clusterCount+2; c++ {
+	for c := uint32(2); c < last; c++ {
 		if _, err := fs.f.ReadAt(buf[:], fatBase+int64(c)*4); err != nil {
 			return 0, fmt.Errorf("fat32: read FAT entry: %w", err)
 		}
@@ -1841,6 +2023,9 @@ func (fs *fat32FS) allocCluster() (uint32, error) {
 func (fs *fat32FS) setFATEntry(cluster uint32, value uint32) error {
 	if fs.info.fixedRoot() {
 		return fs.setNarrowFATEntry(cluster, value)
+	}
+	if !fs.validCluster(cluster) {
+		return fmt.Errorf("fat32: cluster %d is outside the volume (valid 2..%d)", cluster, fs.clusterCount()+1)
 	}
 	fatBase := fs.info.FATOffset(fs.partOffset)
 	fatBytes := int64(fs.info.FATSize) * int64(fs.info.BytesPerSector)
@@ -1878,7 +2063,11 @@ func (fs *fat32FS) dotDotCluster(parentCluster uint32) uint32 {
 // dirCluster so it names parentCluster. A directory whose second entry is not
 // ".." (a hand-made or damaged image) is left alone.
 func (fs *fat32FS) setDotDot(dirCluster, parentCluster uint32) error {
-	off := fs.info.DataOffset(fs.partOffset) + int64(dirCluster-2)*int64(fs.info.ClusterSize()) + dirEntrySize
+	base, err := fs.clusterOff(dirCluster)
+	if err != nil {
+		return err
+	}
+	off := base + dirEntrySize
 	var ent [dirEntrySize]byte
 	if _, err := fs.f.ReadAt(ent[:], off); err != nil {
 		return fmt.Errorf("fat32: read \"..\" entry: %w", err)

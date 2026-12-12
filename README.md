@@ -134,8 +134,22 @@ out-of-memory kill:
 - `Resize` reads the first FAT only after proving the whole FAT is in the
   image (a 128 GiB FAT claim allocated 137 GB before this).
 
-`FuzzOpenAndRead` drives the read surface; the regression tests are in
-`bombs_test.go`.
+- every cluster number read from the image (a directory entry's start cluster,
+  a FAT link, the root cluster) is checked against the valid range
+  `2..CountofClusters+1` (fatgen103) before a FAT index or a data offset is
+  computed from it: a forged entry is refused instead of making `DeleteFile`,
+  `WriteFile` or `Truncate` write inside the FAT or past the volume. `Open`
+  refuses a root cluster outside the volume and a volume with no data cluster;
+- an entry whose name holds `/`, `\` or NUL is not listed;
+- `Rename` follows rename(2): a file cannot replace a directory, a directory
+  cannot replace a file or a non-empty directory, and a directory cannot move
+  into itself or one of its descendants.
+
+`FuzzOpenAndRead` drives the read surface and `FuzzHostileWrites` the mutating
+one (`WriteFile`, `Truncate`, `MkDir`, `Rename`, `DeleteFile`, `DeleteDir` on a
+hostile FAT and root directory); the regression tests are in `bombs_test.go`
+and `cluster_bounds_test.go`. CI runs the suite under `GOMEMLIMIT=1GiB` and
+runs `govulncheck`.
 
 ## Limitations
 

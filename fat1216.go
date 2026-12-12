@@ -297,6 +297,9 @@ func (fs *fat32FS) fatEntry(cluster uint32) (uint32, error) {
 		}
 		return uint32(binary.LittleEndian.Uint16(sc[:2])), nil
 	}
+	if int64(cluster) >= fs.clusterCount()+2 {
+		return 0, fmt.Errorf("fat32: cluster %d is outside the volume", cluster)
+	}
 	if _, err := fs.f.ReadAt(sc[:], fatBase+int64(cluster)*4); err != nil {
 		return 0, err
 	}
